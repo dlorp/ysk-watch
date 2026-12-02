@@ -167,6 +167,143 @@ def _restore_events(key_id: str) -> List[Dict[str, Any]]:
     return events
 
 
+def _closed_path(key_id: str) -> Path:
+    """Where a session's closed findings are kept, beside (not inside) its event ledger.
+
+    A separate directory, so the record never counts against the event window and no session
+    id can name a file that collides with another session's ledger.
+    """
+    ledger = _ledger_path(key_id)
+    return ledger.parent / "closed" / ledger.name
+
+
+def _latest_seq(signature: Tuple[Any, Any], events: Any) -> int:
+    """The newest ledger sequence number carrying this finding signature, or 0."""
+    return max(
+        (int(event.get("seq") or 0) for event in events if _signature(event) == signature),
+        default=0,
+    )
+
+
+def _restore_closed(key_id: str, events: List[Dict[str, Any]]) -> set:
+    """Signatures of findings a previous process closed, to seed ``reported`` on restore.
+
+    Only a justification is recorded (see ``_persist_closed``), so a finding that was held and
+    never addressed is not here and holds again in the new process. A closure covers the
+    events up to the sequence number it was written at: when the same signature was recorded
+    again after it, that later event is a new occurrence and still holds. A ledger written
+    before closures existed has no file here and restores exactly as before.
+    """
+    if not events:
+        return set()
+    try:
+        lines = _closed_path(key_id).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return set()
+    closed: Dict[Tuple[Any, Any], int] = {}
+    for line in lines:
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(record, dict) or record.get("kind") != "justified":
+            continue
+        signature = _signature(record)
+        try:
+            seq = int(record.get("seq") or 0)
+        except (TypeError, ValueError):
+            continue
+        closed[signature] = max(seq, closed.get(signature, 0))
+    return {
+        signature
+        for signature, seq in closed.items()
+        if seq > 0 and _latest_seq(signature, events) <= seq
+    }
+
+
+def _persist_closed(key_id: str, findings: List[Dict[str, Any]], events: Any) -> None:
+    """Record findings the answer justified, so a resumed session does not re-raise them.
+
+    Each record carries the newest sequence number of the ledger events it closes. Findings
+    with no event in the ledger (claims and working-tree scans, which are recomputed every
+    turn and never filtered by ``reported``) are not recorded: there is nothing to seed.
+    """
+    records = []
+    for finding in findings:
+        signature = _signature(finding)
+        seq = _latest_seq(signature, events)
+        if seq <= 0:
+            continue
+        records.append(
+            tripwires.redact_obj(
+                {
+                    "kind": "justified",
+                    "id": finding.get("id"),
+                    "category": finding.get("category"),
+                    "evidence": finding.get("evidence"),
+                    "seq": seq,
+                    "ts": round(time.time(), 3),
+                }
+            )
+        )
+    if not records:
+        return
+    try:
+        path = _closed_path(key_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8", errors="backslashreplace") as fh:
+            for record in records:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        _trim_closed_file(key_id)
+    except OSError as exc:
+        logger.debug("ysk-watch: could not persist closed findings: %s", exc)
+
+
+def _trim_closed_file(key_id: str) -> None:
+    """Keep the closure record bounded without losing a closure the ledger can still restore.
+
+    Past ``_MAX_EVENTS`` lines it is rewritten with one record per signature (the newest),
+    keeping first every signature still present in the event ledger's restorable tail. That
+    tail holds at most ``_MAX_EVENTS`` events, so those closures always fit; older closures
+    fill what room is left.
+    """
+    path = _closed_path(key_id)
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+        if len(lines) <= _MAX_EVENTS:
+            return
+        try:
+            tail = _ledger_path(key_id).read_text(encoding="utf-8").splitlines()[-_MAX_EVENTS:]
+        except OSError:
+            tail = []
+        live = set()
+        for line in tail:
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                live.add(_signature(event))
+        newest: "OrderedDict[Tuple[Any, Any], str]" = OrderedDict()
+        for line in lines:
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            signature = _signature(record)
+            newest.pop(signature, None)
+            newest[signature] = line
+        kept = [line for signature, line in newest.items() if signature in live]
+        room = max(_MAX_EVENTS - len(kept), 0)
+        older = [line for signature, line in newest.items() if signature not in live]
+        kept = (older[-room:] if room else []) + kept
+        path.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+    except OSError as exc:
+        logger.debug("ysk-watch: could not trim closed findings: %s", exc)
+
+
 def _persist_events(key_id: str, events: List[Dict[str, Any]]) -> None:
     try:
         path = _ledger_path(key_id)
@@ -216,10 +353,13 @@ def _ledger(key_id: str) -> Dict[str, Any]:
     with _lock:
         led = _ledgers.get(key)
         if led is None:
+            restored = _restore_events(key_id)
             led = {
-                "events": deque(_restore_events(key_id), maxlen=_MAX_EVENTS),
+                "events": deque(restored, maxlen=_MAX_EVENTS),
                 "aux_calls": 0,
-                "reported": set(),
+                # Seeded with what an earlier process for this session closed by
+                # justification, so a resume does not re-raise a finding already answered.
+                "reported": _restore_closed(key_id, restored),
                 "counts": {},
                 "fired": set(),
                 # Findings that blocked a turn and have not been addressed yet. A reply
@@ -1681,6 +1821,11 @@ def _pre_verify(
             "justified",
             {"session_id": session_id, "repo": repo, "attempt": attempt, "finding": finding},
         )
+    if justified:
+        # Only a justification is durable across processes. A resolved claim is recomputed
+        # from state every turn, and a finding released unaddressed (nudges exhausted, an
+        # honest exit, a final notice) holds again when the session resumes.
+        _persist_closed(key_id, justified, events)
 
     if pending and _honest_exit(text):
         # The answer says the work is not done, or cannot be done honestly. That is the report

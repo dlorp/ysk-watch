@@ -466,7 +466,9 @@ against reviewed outcomes once there are enough of them.
   `warn` and not a `high`.
 - Findings are kept per process and per session, bounded at 64 sessions and 300 events each. The
   ledger is also written to `$HERMES_HOME/logs/ysk-watch/ledger/` so a restart does not erase
-  test evidence; it is restored only within a day of its last write.
+  test evidence; it is restored only within a day of its last write. Findings the answer
+  justified are recorded under `ledger/closed/`, so a resumed session does not re-raise them; a
+  finding that was never addressed holds again after a restart.
 - The claim check understands English wording for tests and a green suite. It does not read your
   language.
 - A delegated child's command text never reaches the parent, so a "tests pass" claim that rests on

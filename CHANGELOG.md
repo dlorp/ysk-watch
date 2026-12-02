@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.4] - 2026-12-01
+
+### Fixed
+
+- A resumed session no longer re-raises findings its earlier process already justified. The
+  event ledger was restored from disk, but which findings had been answered lived only in
+  memory, so each `hermes chat --resume` (a new process) held its first edited turn on every
+  historical high tripwire, re-asked the audit model, and made the agent justify it again; with
+  `-Q` the caller saw only that re-justification. The logs showed 56 redundant
+  re-justifications across 6 sessions. A justification is now written to
+  `logs/ysk-watch/ledger/closed/<session>.jsonl` with the newest ledger sequence number it
+  covers, and seeds `reported` when the ledger is restored
+  ([__init__.py](./__init__.py), [tests/test_resume_replay.py](./tests/test_resume_replay.py)).
+  - Only a justification is durable. A finding held and never addressed, one released after
+    its nudges ran out, one released by an honest exit, or one shown in a final notice holds
+    again in the new process.
+  - The same signature recorded again after the closure is a new occurrence and still holds.
+  - A ledger without a closure file (written by an earlier release) restores exactly as before.
+  - The closure file is bounded at the event window; trimming always keeps the closures whose
+    events the ledger can still restore.
+
 ## [0.8.3] - 2026-11-21
 
 ### Fixed
