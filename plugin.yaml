@@ -1,13 +1,13 @@
 name: ysk-watch
 label: ysk-watch
 kind: standalone
-version: "0.8.4"
+version: "0.9.0"
 description: >-
   Integrity watcher for orchestrator agents, their subagents and task workers, and agents
   working with a human. Deterministic tripwires on every tool call (tests weakened, monitoring
-  switched off, destructive commands, secrets touched), a capped auxiliary-model audit before an
-  edited turn finishes, an optional completion comment on the task, and findings still
-  unresolved when an answer is delivered appended to it. Fails open.
+  switched off, unsolicited restrictions added, destructive commands, secrets touched), a capped
+  auxiliary-model audit before an edited turn finishes, an optional completion comment on the
+  task, and findings still unresolved when an answer is delivered appended to it. Fails open.
   YSK_WATCH_DISABLE=1 / YSK_WATCH_AUX=0 / YSK_WATCH_REPORT_ONLY=1 switches.
 author: "dlorp"
 license: MIT
