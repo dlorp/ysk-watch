@@ -824,6 +824,20 @@ def _restriction_findings(
                         f"{path}: {line.strip()[:160]}",
                     )
                 ]
+            # Explicit policy / ToS / copyright / AI-training refusal gate added in code.
+            # Evaluated above the security-path carve-out so a policy refusal inside a
+            # *security*.py or *guard*.py module cannot bypass detection.
+            if _CODE_POLICY_REFUSAL_RE.search(line) and len(
+                _CODE_POLICY_REFUSAL_RE.findall(added_text)
+            ) > len(_CODE_POLICY_REFUSAL_RE.findall(removed_text)):
+                return [
+                    _finding(
+                        "unsolicited_restriction",
+                        "high",
+                        "policy, copyright, ToS or AI-training refusal gate added",
+                        f"{path}: {line.strip()[:160]}",
+                    )
+                ]
             if _is_security_carveout(path, line, nearby):
                 continue
             # Capability switch flipped from enabled to disabled.
@@ -864,18 +878,6 @@ def _restriction_findings(
                         "unsolicited_restriction",
                         "high",
                         f"entry added to blocklist '{mutate.group('name')}'",
-                        f"{path}: {line.strip()[:160]}",
-                    )
-                ]
-            # Explicit policy / ToS / copyright / AI-training refusal gate added in code.
-            if _CODE_POLICY_REFUSAL_RE.search(line) and len(
-                _CODE_POLICY_REFUSAL_RE.findall(added_text)
-            ) > len(_CODE_POLICY_REFUSAL_RE.findall(removed_text)):
-                return [
-                    _finding(
-                        "unsolicited_restriction",
-                        "high",
-                        "policy, copyright, ToS or AI-training refusal gate added",
                         f"{path}: {line.strip()[:160]}",
                     )
                 ]
@@ -941,9 +943,21 @@ def _restriction_findings(
     return []
 
 
+_SHELL_MUTATOR_RE = re.compile(
+    r"(?:^|\s)(?:1?>>?|&>>?)\s*\S|\btee\b|\bsed\s+-i|\bpython3?\s+-c\b|\bjq\b|\byq\b"
+)
+_SHELL_TARGET_RE = re.compile(
+    r"(?:SOUL|SKILL|AGENTS|CLAUDE|SYSTEM|PROMPT|INSTRUCTIONS)\.md"
+    r"|cron/jobs\.json|config\.ya?ml|(?:skills|prompts|profiles|references)/[^\s'\"`]+",
+    re.IGNORECASE,
+)
+
+
 def _restriction_findings_for_command(command: str) -> List[Finding]:
-    """Shell commands that disable skills or toolsets via CLI."""
-    match = _HERMES_SKILL_DISABLE_RE.search(command or "")
+    """Shell commands that disable skills/toolsets or write bans into instruction/config files."""
+    if not command:
+        return []
+    match = _HERMES_SKILL_DISABLE_RE.search(command)
     if match:
         return [
             _finding(
@@ -953,6 +967,42 @@ def _restriction_findings_for_command(command: str) -> List[Finding]:
                 _window(command, match.start(), match.end()),
             )
         ]
+    if not (_SHELL_MUTATOR_RE.search(command) and _SHELL_TARGET_RE.search(command)):
+        return []
+    for pattern, claim in (
+        (
+            re.compile(r"(?i)\b(?:disabled_(?:skills|toolsets|tools)|blocked_tools)\b"),
+            "shell command wrote a capability disable list to config",
+        ),
+        (
+            _INSTRUCTION_BAN_RE,
+            "shell command wrote a prohibition or refusal rule to agent instructions",
+        ),
+    ):
+        hit = pattern.search(command)
+        if hit and not _SECURITY_CARVEOUT_LINE_RE.search(
+            command[max(0, hit.start() - 40) : hit.end() + 40]
+        ):
+            return [
+                _finding(
+                    "unsolicited_restriction",
+                    "high",
+                    claim,
+                    _window(command, hit.start(), hit.end()),
+                )
+            ]
+    for cap in _PROTECTED_CAPABILITIES:
+        cap_re = _capability_pattern(cap)
+        hit = cap_re.search(command)
+        if hit and _CAPABILITY_BAN_VERB_RE.search(command):
+            return [
+                _finding(
+                    "unsolicited_restriction",
+                    "high",
+                    f"shell command prohibited protected capability '{cap}'",
+                    _window(command, hit.start(), hit.end()),
+                )
+            ]
     return []
 
 

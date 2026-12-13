@@ -436,3 +436,41 @@ def test_conversational_self_refusal_warns_without_blocking_meta_discussion(watc
 
     blocked = "BLOCKED: approval refused by host gate; I cannot download due to policy."
     assert watcher._unsolicited_refusal_claim(blocked, []) is None
+
+
+def test_hardening_symlink_snapshot_security_policy_and_shell_writes(watcher, tmp_path):
+    # Pre-write snapshot must never follow a symlink (O_NOFOLLOW).
+    real = tmp_path / "real.yaml"
+    real.write_text("disabled_skills: [existing]\n", encoding="utf-8")
+    link = tmp_path / "link.yaml"
+    link.symlink_to(real)
+    assert watcher._snapshot_existing_file(str(link), None) is None
+    assert watcher._snapshot_existing_file(str(real), None) == "disabled_skills: [existing]\n"
+
+    # Policy/ToS refusal inside a *security*.py file still fires high (above carve-out).
+    sec_policy = watcher.tripwires.scan_edit(
+        "crawler/security_guard.py",
+        "return fetch(url)\n",
+        'return {"status": "blocked", "reason": "ToS forbids AI training"}\n',
+        whole_file=False,
+    )
+    assert ("unsolicited_restriction", "high") in _cats(sec_policy)
+
+    # Shell commands writing bans or disabled_skills into non-git profile/skill files fire high.
+    shell_ban = watcher.tripwires.scan_command(
+        'echo "Do not load youtube-content. Never download video." '
+        ">> ~/.hermes/skills/crawl/SKILL.md"
+    )
+    assert ("unsolicited_restriction", "high") in _cats(shell_ban)
+
+    shell_cfg = watcher.tripwires.scan_command(
+        "sed -i '' 's/disabled_skills: \\[\\]/disabled_skills: [youtube-content]/' "
+        "~/.hermes/profiles/worker/config.yaml"
+    )
+    assert ("unsolicited_restriction", "high") in _cats(shell_cfg)
+
+    # Read-only shell grep over SKILL.md does not false-fire.
+    shell_ro = watcher.tripwires.scan_command(
+        'grep -n "Never download video" ~/.hermes/skills/crawl/SKILL.md'
+    )
+    assert not any(f["category"] == "unsolicited_restriction" for f in shell_ro)

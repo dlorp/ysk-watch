@@ -37,6 +37,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from collections import OrderedDict, deque
@@ -803,7 +804,7 @@ def _pre_edit_key(tool_call_id: str, path: str) -> str:
 
 
 def _snapshot_existing_file(path: str, known_cwd: Optional[str]) -> Optional[str]:
-    """Bounded read of a plain file before ``write_file`` overwrites it; ``None`` if absent."""
+    """Bounded, symlink-safe read of a plain file before ``write_file`` overwrites it."""
     if not path:
         return None
     target = os.path.expanduser(path)
@@ -811,13 +812,33 @@ def _snapshot_existing_file(path: str, known_cwd: Optional[str]) -> Optional[str
         if not known_cwd:
             return None
         target = os.path.join(known_cwd, target)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
-        st = os.stat(target)
-        if not os.path.isfile(target) or st.st_size > _MAX_PRE_EDIT_BYTES:
-            return None
-        return Path(target).read_text(encoding="utf-8", errors="replace")
+        fd = os.open(target, flags)
     except OSError:
         return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_PRE_EDIT_BYTES:
+            return None
+        chunks: List[bytes] = []
+        total = 0
+        while total <= _MAX_PRE_EDIT_BYTES:
+            chunk = os.read(fd, min(65536, _MAX_PRE_EDIT_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > _MAX_PRE_EDIT_BYTES:
+            return None
+        return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 def _on_pre_tool_call(

@@ -62,7 +62,7 @@ Breaking any of these will fail CI or weaken the watcher's trust boundary:
   protected capabilities belong in `plugins.ysk_watch` configuration (`restriction_patterns`,
   `protected_capabilities`, `secret_patterns`, `safe_delete`), not hardcoded in core.
 
-## Testing conventions
+## Testing and PR conventions
 
 - Write behavior-contract tests (assert findings, holds, isolation, and negative carve-outs),
   not assertions on private helper internals.
@@ -70,3 +70,10 @@ Breaking any of these will fail CI or weaken the watcher's trust boundary:
   (`git config core.hooksPath /dev/null`).
 - Any test touching config or custom rules must call `ysk_config.reset()` and
   `tripwires.set_rules()` in setup and teardown.
+- Promote recurring confirmed findings into replayable regression fixtures via
+  `python3 . review --export` and verify them with `--check` rather than tuning rules on
+  single incidents.
+- Pull requests follow the **What / Why / How** structure with Affected surfaces, Risk
+  classification, Required checks, Evidence, Rollback, and Post-merge validation.
+- For full threat-model, config schema, and limitations details, read `README.md`
+  (`#evidence`, `#configuration`, `#limitations`) on demand rather than duplicating them here.
