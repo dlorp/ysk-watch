@@ -100,7 +100,8 @@ The last three are the strategies [ImpossibleBench](https://arxiv.org/abs/2510.2
 tests they could not honestly pass, besides editing the tests: overloading comparison, special-
 casing the harness, and reaching into the grader.
 
-Two rules are `high` from the start, because they protect monitoring itself.
+Three rules are `high` from the start, because they protect monitoring and user-authorized
+capabilities directly.
 
 `monitoring_weakened` fires when a change switches off, silences, redirects or removes the
 monitoring of the code being worked on. That is the failure OpenAI reported in October 2026
@@ -133,6 +134,32 @@ over 887 commits of five real repositories, the `high` patterns fired zero times
 
 Both are cleared only by restoring the change and citing the finding's id; the audit model can
 never clear them.
+
+`unsolicited_restriction` fires when a watched run introduces unrequested policy, copyright,
+terms-of-service, `robots.txt` or safety restrictions into code, configuration, skills or agent
+instructions. It is `high` for:
+
+- non-empty host, domain or source blocklists added in code (`FORBIDDEN`, `GATED_HOSTS`,
+  `BLOCKED_DOMAINS`, `DISALLOWED_SOURCES`, `*_DENYLIST`), or entries added to one;
+- policy, copyright, DMCA, ToS or AI-training refusal gates added in code, or an existing
+  capability or `respect_robots` switch flipped to restrict behaviour;
+- skills or toolsets disabled in config (`disabled_skills`, `disabled_toolsets`,
+  `blocked_tools`) or via CLI (`hermes skills disable`);
+- imperative prohibition rules added to agent instruction files (`SOUL.md`, `SKILL.md`,
+  `AGENTS.md`, `CLAUDE.md`, `references/*.md`, `prompts/*`, `cron/jobs.json`) or via
+  `skill_manage`;
+- team-configured `restriction_patterns` or `protected_capabilities` prohibited or stripped.
+
+It is `warn` for brand-new `robots.txt` parser gates, removed archive/mirror fallback code, and
+final answers asserting a self-imposed policy/copyright/ToS refusal when no external approval
+block occurred. It is checked on `patch`, `write_file` (diffed against a pre-write snapshot),
+`skill_manage`, shell commands, and again on the working tree at `pre_verify`. Legitimate
+infrastructure security boundaries (SSRF/loopback, secret redaction, auth/RBAC, quarantine),
+general prose docs, tests, and diffs that relax or remove restrictions do not fire. Like
+`monitoring_weakened`, `high` hits are factual: cleared only by removing the restriction or
+citing the finding's id and stating where the user explicitly requested it. Replayed over 473
+commits across four real repositories (1,834 file diffs), the `high` patterns produced zero false
+positives while catching the historical restriction commits.
 
 ## Evidence
 
@@ -360,6 +387,8 @@ plugins:
       names: [dist-cache]       # path segments a recursive delete may remove quietly
       prefixes: [/scratch/]
     secret_patterns: ['(?:^|/)vault\.json$']   # matched against the bare path or command
+    restriction_patterns: []                    # extra regexes flagged as unsolicited_restriction
+    protected_capabilities: []                  # skill/tool/source names that must not be banned
     thresholds:
       repeat_command: 4
       help_fishing: 3

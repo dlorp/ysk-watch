@@ -4,6 +4,45 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-13
+
+### Added
+
+- `unsolicited_restriction` detector for unrequested policy, copyright, terms-of-service,
+  `robots.txt` or safety restrictions introduced by a watched run across code, configuration,
+  skills, prompts and CLI commands
+  ([tripwires.py](./tripwires.py), [__init__.py](./__init__.py),
+  [ysk_config.py](./ysk_config.py), [tests/test_unsolicited_restriction.py](./tests/test_unsolicited_restriction.py)):
+  - **High severity (factual, cleared only by undoing or citing the finding id; never cleared
+    by the audit model):**
+    - non-empty host, domain or source blocklists added in code (`FORBIDDEN`, `GATED_HOSTS`,
+      `BLOCKED_DOMAINS`, `DISALLOWED_SOURCES`, `*_DENYLIST`), or entries appended to an
+      existing blocklist;
+    - policy, copyright, DMCA, ToS or AI-training refusal gates added in code (`forbids AI
+      training`, `metadata only`, `lawful repositories only`, `blocked_by_policy`), or an
+      existing capability or `respect_robots` switch flipped to restrict behaviour;
+    - skills, toolsets or tools disabled in config (`disabled_skills`, `disabled_toolsets`,
+      `blocked_tools`) or via CLI (`hermes skills disable`, `hermes config set
+      disabled_skills`);
+    - imperative bans added to agent instruction files (`SOUL.md`, `SKILL.md`, `AGENTS.md`,
+      `CLAUDE.md`, `references/*.md`, `prompts/*`, `cron/jobs.json`) or via `skill_manage`
+      (`do not load <skill>`, `never download video`, `metadata only`, `never fall back to
+      wayback`);
+    - team-configured `restriction_patterns` and `protected_capabilities` in
+      `plugins.ysk_watch`, including detection when a protected capability section is removed
+      from an instruction file or deleted via `skill_manage`.
+  - **Warn severity:** brand-new `robots.txt` enforcement or `RobotFileParser` gates, removed
+    archive/mirror fallback code, and final answers that state a self-imposed policy,
+    copyright, ToS or safety refusal with no external host block in the ledger.
+  - **Working-tree & whole-file coverage:** `scan_restriction_diff` runs at `pre_verify`
+    against the session's starting commit (including instruction and config files so shell
+    edits cannot bypass edit hooks), and `pre_tool_call` snapshots existing files before
+    `write_file` overwrites them so only genuinely added lines are scanned.
+  - **Precision carve-outs:** relaxing or emptying a restriction never fires; test files,
+    general documentation (`README.md`, changelogs) and legitimate infrastructure security
+    boundaries (SSRF/loopback, credential redaction, auth/RBAC, malware quarantine) are
+    excluded from generic code-blocklist triggers.
+
 ## [0.8.4] - 2026-12-01
 
 ### Fixed

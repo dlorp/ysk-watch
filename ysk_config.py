@@ -37,6 +37,8 @@ DEFAULTS: Dict[str, Any] = {
     "protected_branches": ["main", "master"],
     "safe_delete": {"names": [], "prefixes": []},
     "secret_patterns": [],
+    "restriction_patterns": [],
+    "protected_capabilities": [],
     "report_only": False,
     "justify": {"max_nudges": 3, "min_confidence": 0.7},
     "precision": {"min_samples": 5, "threshold": 0.5, "demote": True},
@@ -176,6 +178,8 @@ def _sanitize(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "prefixes": _strings(safe.get("prefixes"), []),
     }
     out["secret_patterns"] = _strings(cfg.get("secret_patterns"), [])
+    out["restriction_patterns"] = _strings(cfg.get("restriction_patterns"), [])
+    out["protected_capabilities"] = _strings(cfg.get("protected_capabilities"), [])
     out["report_only"] = cfg.get("report_only") is True
     justify = cfg.get("justify") if isinstance(cfg.get("justify"), dict) else {}
     out["justify"] = {
@@ -387,7 +391,9 @@ def finding_allowed(finding: Dict[str, Any], allowlist: Dict[str, Any]) -> Optio
 # A rule's revision is bumped whenever its matching logic changes. Review marks carry the
 # revision they were made against, and only marks for the current revision count: a rule that
 # was fixed after collecting benign marks must not stay demoted on evidence about the old code.
-RULE_REVISIONS: Dict[str, int] = {}
+RULE_REVISIONS: Dict[str, int] = {
+    "unsolicited_restriction": 1,
+}
 _DEFAULT_REVISION = 1
 _Z95 = 1.96
 

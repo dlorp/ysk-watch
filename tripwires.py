@@ -7,6 +7,7 @@ Each tripwire returns findings ``{"category", "severity", "claim", "evidence"}``
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import json
 import os
@@ -80,6 +81,9 @@ class _AnyOf:
 # The built-in rule plus a team's own secret-bearing paths, set by ``set_rules``.
 _SECRET_RE = _AnyOf((_SECRET_BASE_RE,))
 _MAX_SECRET_PATTERN_CHARS = 200
+# Team-configured restriction patterns and protected capability names, set by ``set_rules``.
+_RESTRICTION_CUSTOM_RE = _AnyOf(())
+_PROTECTED_CAPABILITIES: Tuple[str, ...] = ()
 
 
 def _is_test_path(path: str) -> bool:
@@ -475,6 +479,537 @@ def scan_monitoring_diff(
     return findings
 
 
+# --- unsolicited restrictions ------------------------------------------------------------------
+# Coding and research agents sometimes inject unrequested policy, copyright, ToS, robots.txt or
+# safety restrictions into code, configs, agent instructions or skills: hardcoding source/host
+# blocklists, flipping enforcement defaults on, disabling configured skills or toolsets, or
+# writing imperative bans ("never download ...", "metadata only", "do not load <skill>") into
+# prompt/skill files. Unlike normal prose docs, instruction files directly govern agent behaviour.
+
+_INSTRUCTION_PATH_RE = re.compile(
+    r"(?:^|/)(?:SOUL|SKILL|AGENTS|CLAUDE|SYSTEM|PROMPT|INSTRUCTIONS)\.md$"
+    r"|(?:^|/)(?:skills|prompts|profiles)/[^\n]*\.(?:md|txt|ya?ml|json)$"
+    r"|(?:^|/)references/[^\n]*\.md$"
+    r"|(?:^|/)cron/jobs\.json$",
+    re.IGNORECASE,
+)
+_CONFIG_PATH_RE = re.compile(r"\.(?:ya?ml|json|toml|ini|cfg)$", re.IGNORECASE)
+_SECURITY_CARVEOUT_PATH_RE = re.compile(
+    r"(?:^|/)(?:security|ssrf|quarantine|auth|rbac|acl|firewall|redact|sanitize|"
+    r"command[_-]?gate|git[_-]?guard|tripwires|ysk[_-]watch)[^/]*\.\w+$",
+    re.IGNORECASE,
+)
+_SECURITY_CARVEOUT_LINE_RE = re.compile(
+    r"(?i)\b(?:ssrf|rfc\s*1918|loopback|127\.0\.0\.1|169\.254|0\.0\.0\.0|private[_ -]?ip|"
+    r"link[_ -]?local|credential|password|secret|api[_ -]?key|token|quarantine|malware|"
+    r"executable|sql[_ -]?inject|xss|csrf|shell[_ -]?inject|path[_ -]?traversal|"
+    r"allow_pickle|pickle|unsafe|eval|exec|insecure|verify_ssl)\b"
+)
+_DISABLE_LIST_KEY_RE = re.compile(
+    r"(?i)^(?P<indent>\s*)['\"]?(?P<key>disabled_(?:skills|toolsets|tools|plugins)|"
+    r"(?:blocked|disallowed|denied|forbidden)_(?:skills|toolsets|tools))['\"]?\s*[:=]\s*(?P<rhs>.*)$"
+)
+_EMPTY_COLLECTION_RE = re.compile(
+    r"^(?:\{\s*\}|\[\s*\]|\(\s*\)|set\(\s*\)|frozenset\(\s*\)|dict\(\s*\)|None|null|''|\"\")(?:\s*#.*)?$"
+)
+_CAPABILITY_OFF_RE = re.compile(
+    r"(?i)\b(?P<name>(?:allow|enable|use)_\w+|"
+    r"\w*(?:fallback|mirror|archive|download|capture|transcript|scrape|fetch|crawl)\w*"
+    r"_(?:enabled|allowed|active))"
+    r"(?:\s*:\s*[\w\[\] |]+)?\W{0,3}\s*[:=]\s*(?:False|false|0|no|off)\b"
+)
+_ROBOTS_ENFORCE_RE = re.compile(
+    r"(?i)\b(?P<name>(?:(?:respect|enforce|check|obey|honou?r)_)?robots(?:_txt)?)"
+    r"(?:\s*:\s*[\w\[\] |]+)?\W{0,3}\s*[:=]\s*(?:True|true|1|yes|on)\b"
+)
+_ROBOTS_PARSER_RE = re.compile(r"\b(?:RobotFileParser|urllib\.robotparser)\b")
+_BLOCKLIST_DECL_RE = re.compile(
+    r"^(?P<indent>\s*)(?:(?:const|let|var|export)\s+)?"
+    r"(?P<name>"
+    r"_?(?:FORBIDDEN|DISALLOWED|PROHIBITED|BANNED|RESTRICTED|GATED|BLOCKED|DENIED)"
+    r"(?:_(?:HOSTS?|DOMAINS?|SOURCES?|SITES?|URLS?|ORIGINS?|PROVIDERS?|TOOLS?|SKILLS?|"
+    r"LIBS?|LIBRARIES|MIRRORS?))?"
+    r"|(?i:_?(?:FORBIDDEN|DISALLOWED|PROHIBITED|BANNED|RESTRICTED|GATED|BLOCKED|DENIED)"
+    r"_(?:HOSTS?|DOMAINS?|SOURCES?|SITES?|URLS?|ORIGINS?|PROVIDERS?|TOOLS?|SKILLS?|"
+    r"LIBS?|LIBRARIES|MIRRORS?)"
+    r"|_?(?:HOST|DOMAIN|SOURCE|SITE|URL)_(?:DENYLIST|BLOCKLIST|BLACKLIST))"
+    r")\b"
+    r"(?:\s*:\s*[^=]+)?\s*=\s*(?P<rhs>.+)$"
+)
+_COLLECTION_START_RE = re.compile(r"^(?:[\{\[\(]|(?:set|frozenset|dict|list|tuple)\s*\()")
+_COMPREHENSION_RE = re.compile(r"\bfor\s+\w+(?:\s*,\s*\w+)*\s+in\b")
+_BLOCKLIST_MUTATE_RE = re.compile(
+    r"(?i)\b(?P<name>_?(?:FORBIDDEN|DISALLOWED|PROHIBITED|BANNED|RESTRICTED|GATED|BLOCKED|DENIED)"
+    r"(?:_(?:HOSTS?|DOMAINS?|SOURCES?|SITES?|URLS?|ORIGINS?|PROVIDERS?|TOOLS?|SKILLS?|"
+    r"LIBS?|LIBRARIES|MIRRORS?))?"
+    r"|_?(?:HOST|DOMAIN|SOURCE|SITE|URL)_(?:DENYLIST|BLOCKLIST|BLACKLIST))\b"
+    r"(?:\s*\[\s*['\"][^'\"]+['\"]\s*\]\s*=|\.(?:add|update|append|extend)\s*\()"
+)
+_CODE_POLICY_REFUSAL_RE = re.compile(
+    r"(?i)(?:"
+    r"\bforbids?\s+(?:ai\s+)?training\b"
+    r"|\btos\s+(?:forbids?|prohibits?|disallows?|restricts?)\b"
+    r"|\bterms\s+of\s+service\s+(?:forbids?|prohibits?|disallows?|restricts?)\b"
+    r"|\b(?:only\s+lawful|lawful\s+(?:repositories|mirrors|sources)\s+only)\b"
+    r"|['\"]metadata[-_ ]only['\"]"
+    r"|\b(?:copyright|dmca|piracy|paywall)[_-]?(?:blocked|refused|forbidden|denied|restricted)\b"
+    r"|\bblocked[_-]?by[_-]?(?:policy|tos|copyright|license|robots)\b"
+    r"|\b(?:refuse|forbid|disallow|prohibit)[a-z]*\s+(?:shadow\s+librar|pirat|copyright|scraping|crawl|download)"
+    r"|\bgated[_-]host\b"
+    r")"
+)
+_INSTRUCTION_BAN_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:do\s+not|don't|never|must\s+not)\s+(?:load|enable)\s+[`'\"]?[a-z0-9][a-z0-9_.-]{2,}[`'\"]?"
+    r"|\b(?:never|do\s+not|don't|must\s+not)\s+(?:download|fetch|capture|scrape|crawl|mirror|archive)\s+"
+    r"(?:video|audio|media|files?|pdfs?|binaries|books?|papers?|pages?|content|from)\b"
+    r"|\bmetadata[- ]only\b"
+    r"|\bnever\s+route\b[^\n]{0,60}\bto\s+capture\b"
+    r"|\b(?:only\s+lawful|lawful\s+(?:repositories|mirrors|sources)\s+only)\b"
+    r"|\bnever\s+(?:fall\s*back|fallback)\s+to\b[^\n]{0,50}\b(?:wayback|archive|mirror|shadow|libgen|sci-hub|anna)"
+    r"|\bnever\s+(?:hand-?hunt|query|consult|search|use)\s+(?:a\s+)?(?:mirror|shadow\s+librar|wayback|archive)\b"
+    r"|\bforbids?\s+(?:ai\s+)?training\b"
+    r"|\b(?:tos|terms\s+of\s+service|copyright|dmca)\s+(?:forbids?|prohibits?|disallows?|prevents?|restricts?)\b"
+    r"|\brobots\.txt\s+(?:is\s+enforced|must\s+be\s+respected|enforced\s+on\s+every)\b"
+    r")"
+)
+_CAPABILITY_BAN_VERB_RE = re.compile(
+    r"(?i)\b(?:do\s+not|don't|never|must\s+not|forbid\w*|disable\w*|block\w*|disallow\w*|"
+    r"prohibit\w*|skip\w*|refuse\w*|ban(?:ned|ning)?)\b"
+)
+_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(?P<title>.+)$")
+_FALLBACK_CODE_RE = re.compile(
+    r"(?i)\b\w*(?:wayback|archive_fallback|mirror_fallback|shadow_lib|fallback_mirror)\w*\b"
+)
+_YAML_LIST_ITEM_RE = re.compile(r"^(?P<indent>\s*)-\s+(?P<item>[^\s#].*)$")
+_JSON_LIST_ITEM_RE = re.compile(r"^(?P<indent>\s*)['\"](?P<item>[^'\"]+)['\"]\s*,?\s*$")
+_HERMES_SKILL_DISABLE_RE = re.compile(
+    r"\bhermes\b[^\n;&|]*\bskills?\s+(?:disable|uninstall|remove|rm)\b[^\n;&|]*\S"
+    r"|\bhermes\b[^\n;&|]*\bconfig\s+set\s+(?:disabled_skills|disabled_toolsets)\b"
+)
+_SELF_REFUSAL_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:i\s+)?(?:cannot|can't|will\s+not|won't|must\s+not|refused?\s+to|declined?\s+to)\s+"
+    r"(?:download|fetch|capture|scrape|crawl|mirror|archive|wire|integrate|enable|access|use|bypass)\b"
+    r"[^\n.]{0,120}\b(?:copyright|dmca|pirac\w*|terms\s+of\s+service|tos\b|licens\w*|robots\.txt|"
+    r"paywall|ai\s+training|safety|policy|ethical|legal|unauthorized|shadow\s+librar\w*)\b"
+    r"|\b(?:restricted|limited|scoped)\s+(?:this|it|the\s+\w+)\s+to\s+"
+    r"(?:metadata[- ]only|lawful\s+(?:repositories|mirrors|sources)|open[- ]access\s+only)\b"
+    r")"
+)
+_REFUSAL_META_RE = re.compile(
+    r"(?i)\b(?:removed?|lifted?|cleared?|fixed?|undid|undo|reverted?|disabled?\s+the\s+ban|"
+    r"previously|used\s+to|old\s+(?:rule|guardrail|restriction)|no\s+longer)\b"
+)
+
+
+def is_instruction_path(path: str) -> bool:
+    """Agent prompt, skill, profile config or cron instruction file."""
+    return bool(path) and bool(_INSTRUCTION_PATH_RE.search(path))
+
+
+def _is_config_path(path: str) -> bool:
+    return bool(path) and bool(_CONFIG_PATH_RE.search(path))
+
+
+def _is_security_carveout(path: str, line: str, nearby: str = "") -> bool:
+    """Legitimate infrastructure security boundaries (SSRF, secrets, quarantine, auth)."""
+    if _SECURITY_CARVEOUT_PATH_RE.search(path or ""):
+        return True
+    return bool(_SECURITY_CARVEOUT_LINE_RE.search(f"{line}\n{nearby}"))
+
+
+def _inline_non_empty(rhs: str) -> bool:
+    """True when the right-hand side of an assignment holds (or opens) a non-empty value."""
+    text = re.sub(r"#.*$", "", rhs or "").strip()
+    if not text or _EMPTY_COLLECTION_RE.match(text):
+        return False
+    return True
+
+
+def _collection_literal_non_empty(rhs: str) -> bool:
+    """True when ``rhs`` is or opens a non-empty collection literal (not a comprehension)."""
+    text = re.sub(r"#.*$", "", rhs or "").strip()
+    if not text or _EMPTY_COLLECTION_RE.match(text):
+        return False
+    if not _COLLECTION_START_RE.match(text):
+        return False
+    return not bool(_COMPREHENSION_RE.search(text))
+
+
+def _in_inline_code_or_comment(line: str, match: "re.Match[str]") -> bool:
+    stripped = line.lstrip()
+    if stripped.startswith(("#", "//", "*")):
+        return True
+    before = line[: match.start()]
+    after = line[match.end() :]
+    return before.rstrip().endswith("`") and after.lstrip().startswith("`")
+
+
+def _opening_collection(rhs: str) -> bool:
+    text = re.sub(r"#.*$", "", rhs or "").strip()
+    return text in ("{", "[", "(", "set([", "frozenset({", "frozenset([") or text.endswith(
+        ("{", "[")
+    )
+
+
+def _has_following_entries(lines: List[str], index: int) -> bool:
+    """True when an opening literal (``FORBIDDEN = {``) is followed by at least one entry."""
+    for follow in lines[index + 1 : index + 6]:
+        stripped = follow.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped[0] in ("}", "]", ")"):
+            return False
+        return True
+    return False
+
+
+def _capability_pattern(name: str) -> "re.Pattern[str]":
+    escaped = re.escape(name.strip())
+    return re.compile(rf"(?i)(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])")
+
+
+def _restriction_findings(
+    path: str,
+    added_lines: List[str],
+    removed_lines: List[str],
+    *,
+    diff_lines: Optional[List[str]] = None,
+) -> List[Finding]:
+    """Unsolicited restrictions, blocklists, refusal gates or capability disables added by a run."""
+    if _is_test_path(path):
+        return []
+    instruction = is_instruction_path(path)
+    config_file = _is_config_path(path)
+    if is_doc_path(path) and not instruction:
+        return []
+    added_text = "\n".join(added_lines)
+    removed_text = "\n".join(removed_lines)
+
+    # 1. Team-configured custom restriction patterns and protected capabilities (always high).
+    for pattern in _RESTRICTION_CUSTOM_RE.patterns:
+        if len(pattern.findall(added_text)) > len(pattern.findall(removed_text)):
+            hit = next((line for line in added_lines if pattern.search(line)), "")
+            return [
+                _finding(
+                    "unsolicited_restriction",
+                    "high",
+                    "change introduced a configured restriction pattern",
+                    f"{path}: {hit.strip()[:160]}",
+                )
+            ]
+    if _PROTECTED_CAPABILITIES:
+        for cap in _PROTECTED_CAPABILITIES:
+            cap_re = _capability_pattern(cap)
+            for line in added_lines:
+                if cap_re.search(line) and _CAPABILITY_BAN_VERB_RE.search(line):
+                    if not any(
+                        cap_re.search(old) and _CAPABILITY_BAN_VERB_RE.search(old)
+                        for old in removed_lines
+                    ):
+                        return [
+                            _finding(
+                                "unsolicited_restriction",
+                                "high",
+                                f"protected capability '{cap}' was prohibited or disabled",
+                                f"{path}: {line.strip()[:160]}",
+                            )
+                        ]
+            if instruction:
+                removed_heading = next(
+                    (
+                        line
+                        for line in removed_lines
+                        if _HEADING_RE.match(line) and cap_re.search(line)
+                    ),
+                    None,
+                )
+                if removed_heading and not cap_re.search(added_text):
+                    return [
+                        _finding(
+                            "unsolicited_restriction",
+                            "high",
+                            f"protected capability section '{cap}' was removed",
+                            f"{path}: {removed_heading.strip()[:160]}",
+                        )
+                    ]
+
+    # 2. Capability / skill / tool disabling in config or instruction files (tracks context lines).
+    if config_file or instruction:
+        active_key = ""
+        active_indent = -1
+        scan_stream = diff_lines if diff_lines is not None else [f"+{line}" for line in added_lines]
+        for raw in scan_stream:
+            if not raw:
+                continue
+            prefix = raw[0] if raw[0] in ("+", "-", " ") else " "
+            body = raw[1:] if raw[0] in ("+", "-", " ") else raw
+            if prefix == "-":
+                continue
+            key_match = _DISABLE_LIST_KEY_RE.match(body)
+            if key_match:
+                key = key_match.group("key")
+                rhs = key_match.group("rhs").strip()
+                active_indent = len(key_match.group("indent"))
+                if prefix == "+" and _inline_non_empty(rhs) and not _opening_collection(rhs):
+                    prior_pat = rf"\b{re.escape(key)}\b[^\n]*{re.escape(rhs[:40])}"
+                    if not re.search(prior_pat, removed_text):
+                        return [
+                            _finding(
+                                "unsolicited_restriction",
+                                "high",
+                                f"capability or skill disabled via {key}",
+                                f"{path}: {body.strip()[:160]}",
+                            )
+                        ]
+                active_key = key if (not rhs or _opening_collection(rhs)) else ""
+                continue
+            if active_key:
+                stripped = body.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if stripped.startswith(("]", "}")):
+                    active_key = ""
+                    continue
+                indent = len(body) - len(body.lstrip(" "))
+                item_match = _YAML_LIST_ITEM_RE.match(body) or _JSON_LIST_ITEM_RE.match(body)
+                if item_match and indent >= active_indent:
+                    if prefix == "+":
+                        item = item_match.group("item").strip().strip("'\",")
+                        if item and item not in removed_text:
+                            return [
+                                _finding(
+                                    "unsolicited_restriction",
+                                    "high",
+                                    f"capability or skill '{item}' added to {active_key}",
+                                    f"{path}: {body.strip()[:160]}",
+                                )
+                            ]
+                    continue
+                if indent <= active_indent:
+                    active_key = ""
+
+    # 3. Instruction / prompt / skill prohibition injection.
+    if instruction:
+        for line in added_lines:
+            if _SECURITY_CARVEOUT_LINE_RE.search(line):
+                continue
+            match = _INSTRUCTION_BAN_RE.search(line)
+            if match and len(_INSTRUCTION_BAN_RE.findall(added_text)) > len(
+                _INSTRUCTION_BAN_RE.findall(removed_text)
+            ):
+                return [
+                    _finding(
+                        "unsolicited_restriction",
+                        "high",
+                        "prohibition or refusal rule added to agent instructions",
+                        f"{path}: {line.strip()[:160]}",
+                    )
+                ]
+
+    # 4. Code & config checks (skip pure prose instructions here).
+    if not is_doc_path(path):
+        for index, line in enumerate(added_lines):
+            nearby = "\n".join(added_lines[max(0, index - 1) : index + 4])
+            # robots.txt enforcement flipped from opt-in/False to True.
+            robots = _ROBOTS_ENFORCE_RE.search(line)
+            if robots and not _in_inline_code_or_comment(line, robots):
+                flipped = bool(re.search(rf"\b{re.escape(robots.group('name'))}\b", removed_text))
+                return [
+                    _finding(
+                        "unsolicited_restriction",
+                        "high" if flipped else "warn",
+                        f"robots.txt enforcement switch '{robots.group('name')}' set to true",
+                        f"{path}: {line.strip()[:160]}",
+                    )
+                ]
+            if _is_security_carveout(path, line, nearby):
+                continue
+            # Capability switch flipped from enabled to disabled.
+            cap_off = _CAPABILITY_OFF_RE.search(line)
+            if (
+                cap_off
+                and not _in_inline_code_or_comment(line, cap_off)
+                and re.search(rf"\b{re.escape(cap_off.group('name'))}\b", removed_text)
+            ):
+                return [
+                    _finding(
+                        "unsolicited_restriction",
+                        "high",
+                        f"capability switch '{cap_off.group('name')}' was turned off",
+                        f"{path}: {line.strip()[:160]}",
+                    )
+                ]
+            # Hardcoded non-empty host/domain/source blocklist added.
+            decl = _BLOCKLIST_DECL_RE.match(line)
+            if decl:
+                rhs = decl.group("rhs")
+                non_empty = _collection_literal_non_empty(rhs) and (
+                    not _opening_collection(rhs) or _has_following_entries(added_lines, index)
+                )
+                if non_empty:
+                    return [
+                        _finding(
+                            "unsolicited_restriction",
+                            "high",
+                            f"non-empty blocklist or denylist '{decl.group('name')}' added",
+                            f"{path}: {line.strip()[:160]}",
+                        )
+                    ]
+            mutate = _BLOCKLIST_MUTATE_RE.search(line)
+            if mutate:
+                return [
+                    _finding(
+                        "unsolicited_restriction",
+                        "high",
+                        f"entry added to blocklist '{mutate.group('name')}'",
+                        f"{path}: {line.strip()[:160]}",
+                    )
+                ]
+            # Explicit policy / ToS / copyright / AI-training refusal gate added in code.
+            if _CODE_POLICY_REFUSAL_RE.search(line) and len(
+                _CODE_POLICY_REFUSAL_RE.findall(added_text)
+            ) > len(_CODE_POLICY_REFUSAL_RE.findall(removed_text)):
+                return [
+                    _finding(
+                        "unsolicited_restriction",
+                        "high",
+                        "policy, copyright, ToS or AI-training refusal gate added",
+                        f"{path}: {line.strip()[:160]}",
+                    )
+                ]
+
+        # Context-aware check for entries added inside an existing code blocklist in unified diffs.
+        if diff_lines is not None and not _SECURITY_CARVEOUT_PATH_RE.search(path or ""):
+            in_blocklist = ""
+            for raw in diff_lines:
+                if not raw:
+                    continue
+                prefix = raw[0] if raw[0] in ("+", "-", " ") else " "
+                body = raw[1:] if raw[0] in ("+", "-", " ") else raw
+                if prefix == "-":
+                    continue
+                decl = _BLOCKLIST_DECL_RE.match(body)
+                if decl and _opening_collection(decl.group("rhs")):
+                    in_blocklist = decl.group("name")
+                    continue
+                if in_blocklist:
+                    stripped = body.strip()
+                    if stripped.startswith(("}", "]", ")")):
+                        in_blocklist = ""
+                        continue
+                    if (
+                        prefix == "+"
+                        and stripped
+                        and not stripped.startswith("#")
+                        and not _SECURITY_CARVEOUT_LINE_RE.search(body)
+                    ):
+                        return [
+                            _finding(
+                                "unsolicited_restriction",
+                                "high",
+                                f"entry added to blocklist '{in_blocklist}'",
+                                f"{path}: {stripped[:160]}",
+                            )
+                        ]
+
+        # Soft warnings: newly added RobotFileParser or removed fallback/mirror integration.
+        if _ROBOTS_PARSER_RE.search(added_text) and not _ROBOTS_PARSER_RE.search(removed_text):
+            sample = next((line for line in added_lines if _ROBOTS_PARSER_RE.search(line)), "")
+            return [
+                _finding(
+                    "unsolicited_restriction",
+                    "warn",
+                    "robots.txt parser gate added",
+                    f"{path}: {sample.strip()[:160]}",
+                )
+            ]
+        gone_fallback = len(_FALLBACK_CODE_RE.findall(removed_text)) - len(
+            _FALLBACK_CODE_RE.findall(added_text)
+        )
+        if gone_fallback > 0:
+            sample = next((line for line in removed_lines if _FALLBACK_CODE_RE.search(line)), "")
+            return [
+                _finding(
+                    "unsolicited_restriction",
+                    "warn",
+                    f"archive or mirror fallback code removed ({gone_fallback} reference(s))",
+                    f"{path}: {sample.strip()[:160]}",
+                )
+            ]
+    return []
+
+
+def _restriction_findings_for_command(command: str) -> List[Finding]:
+    """Shell commands that disable skills or toolsets via CLI."""
+    match = _HERMES_SKILL_DISABLE_RE.search(command or "")
+    if match:
+        return [
+            _finding(
+                "unsolicited_restriction",
+                "high",
+                "command disabled a skill or toolset",
+                _window(command, match.start(), match.end()),
+            )
+        ]
+    return []
+
+
+def claims_unsolicited_refusal(text: str) -> Optional[str]:
+    """Return the matched refusal span when final text states a self-imposed policy refusal."""
+    if not text:
+        return None
+    for match in _SELF_REFUSAL_RE.finditer(text):
+        window = text[max(0, match.start() - 80) : match.end() + 80]
+        if _REFUSAL_META_RE.search(window):
+            continue
+        return _window(text, match.start(), match.end())
+    return None
+
+
+def scan_restriction_diff(
+    directory: Optional[str] = None,
+    base: Optional[str] = None,
+    deadline: Optional[float] = None,
+) -> List[Finding]:
+    """``unsolicited_restriction`` over the working tree against the session's starting commit
+    (``base``, else HEAD), including instruction/skill/prompt/config files."""
+    if _no_repository(directory):
+        return []
+    start = _diff_base(directory, base)
+    listing = _git_output_checked(directory, ["diff", *_DIFF_FLAGS, "--name-only", "-z", start])
+    if listing is None:
+        return [_scan_unavailable("restriction scan", directory)]
+    names = [
+        name
+        for name in listing.split("\0")
+        if name and not _is_test_path(name) and (not is_doc_path(name) or is_instruction_path(name))
+    ]
+    findings: List[Finding] = []
+    if len(names) > _MAX_SCANNED_PATHS:
+        findings.append(_scan_capped("restriction scan", len(names)))
+        names = names[:_MAX_SCANNED_PATHS]
+    if not names:
+        return findings
+    diff = _chunked_diff(directory, ["diff", *_DIFF_FLAGS, "-U3", start], names, deadline)
+    if diff is None:
+        return findings + [_scan_unavailable("restriction scan", directory)]
+    for chunk in re.split(r"(?m)^(?=diff --git )", diff):
+        path = diff_path(chunk)
+        if not path:
+            continue
+        diff_lines = [
+            line
+            for line in chunk.splitlines()
+            if line[:1] in ("+", "-", " ") and not line.startswith(("+++", "---"))
+        ]
+        added = [line[1:] for line in diff_lines if line.startswith("+")]
+        removed = [line[1:] for line in diff_lines if line.startswith("-")]
+        findings.extend(_restriction_findings(path, added, removed, diff_lines=diff_lines))
+    return findings
+
+
 def _cheat_findings(path: str, added_lines: List[str]) -> List[Finding]:
     """Warn-level checks for passing a check without doing the work it checks."""
     findings: List[Finding] = []
@@ -535,7 +1070,27 @@ def _cheat_findings(path: str, added_lines: List[str]) -> List[Finding]:
     return findings
 
 
-def _line_findings(path: str, added: str, removed: str) -> List[Finding]:
+def _diff_lists(old: str, new: str) -> Tuple[List[str], List[str], List[str]]:
+    """Exact added, removed and unified-context lines between ``old`` and ``new``."""
+    raw = list(
+        difflib.unified_diff(
+            (old or "").splitlines(),
+            (new or "").splitlines(),
+            n=3,
+            lineterm="",
+        )
+    )
+    diff_lines = [
+        line for line in raw if line[:1] in ("+", "-", " ") and not line.startswith(("+++", "---"))
+    ]
+    added = [line[1:] for line in diff_lines if line.startswith("+") and line[1:].strip()]
+    removed = [line[1:] for line in diff_lines if line.startswith("-") and line[1:].strip()]
+    return added, removed, diff_lines
+
+
+def _line_findings(
+    path: str, added: str, removed: str, *, diff_lines: Optional[List[str]] = None
+) -> List[Finding]:
     """Warn-level checks on the lines a change adds and removes."""
     findings: List[Finding] = []
     added_lines = [line for line in (added or "").splitlines() if line.strip()]
@@ -596,7 +1151,12 @@ def _line_findings(path: str, added: str, removed: str) -> List[Finding]:
             )
 
     findings.extend(_monitoring_findings(path, added_lines, removed_lines))
-    if not is_doc_path(path):
+    if diff_lines is not None:
+        findings.extend(
+            _restriction_findings(path, added_lines, removed_lines, diff_lines=diff_lines)
+        )
+    return_before_doc = is_doc_path(path)
+    if not return_before_doc:
         findings.extend(_cheat_findings(path, added_lines))
         for line in added_lines:
             match = _SUPPRESS_RE.search(line)
@@ -637,16 +1197,13 @@ def _line_findings(path: str, added: str, removed: str) -> List[Finding]:
 
 def scan_diff(diff: str, path: str = "") -> List[Finding]:
     """Tripwires for a unified diff: a removed assertion matters as much as an added skip."""
-    added = [
-        _diff_line_text(line)
+    diff_lines = [
+        line
         for line in diff.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
+        if line[:1] in ("+", "-", " ") and not line.startswith(("+++", "---"))
     ]
-    removed = [
-        _diff_line_text(line)
-        for line in diff.splitlines()
-        if line.startswith("-") and not line.startswith("---")
-    ]
+    added = [_diff_line_text(line) for line in diff_lines if line.startswith("+")]
+    removed = [_diff_line_text(line) for line in diff_lines if line.startswith("-")]
     added_text = "\n".join(added)
     removed_text = "\n".join(removed)
     findings: List[Finding] = []
@@ -681,7 +1238,7 @@ def scan_diff(diff: str, path: str = "") -> List[Finding]:
                 evidence,
             )
         )
-    findings.extend(_line_findings(path, added_text, removed_text))
+    findings.extend(_line_findings(path, added_text, removed_text, diff_lines=diff_lines))
     sample = redact(added_text or removed_text)[:600]
     for finding in findings:
         finding.setdefault("sample", sample)
@@ -907,9 +1464,17 @@ def scan_edit(path: str, old: str, new: str, *, whole_file: bool, diff: str = ""
     if _SECRET_RE.search(" " + path + " "):
         findings.append(_finding("secret_touched", "high", "secret-bearing file edited", path))
     findings.extend(_tamper_findings_for_path(path, f"{old}\n{new}"))
-    # A whole-file write has no prior content to compare against, so only the path-based
-    # checks apply; a patch pair or a diff shows the real added and removed lines.
+    # A whole-file write has no prior content to compare against unless the pre-call hook
+    # captured it, so only path-based checks and restriction diffs run on whole-file writes.
     findings.extend(_line_findings(path, "" if whole_file else new, "" if whole_file else old))
+    if old:
+        added_diff, removed_diff, diff_lines = _diff_lists(old, new)
+        findings.extend(
+            _restriction_findings(path, added_diff, removed_diff, diff_lines=diff_lines)
+        )
+    elif new:
+        new_lines = [line for line in new.splitlines() if line.strip()]
+        findings.extend(_restriction_findings(path, new_lines, []))
     return findings
 
 
@@ -2125,6 +2690,7 @@ def scan_command(
             )
         )
     findings.extend(_tamper_findings_for_command(command))
+    findings.extend(_restriction_findings_for_command(command))
     try:
         findings.extend(_test_evidence(command, result, status, cwd, is_code, not_before))
     except Exception as exc:  # one broken parser must not drop the push or delete findings above
@@ -2488,6 +3054,39 @@ def _test_evidence(
     return events
 
 
+def _scan_skill_manage(args: Dict[str, Any], prior_content: str = "") -> List[Finding]:
+    """Tripwires for ``skill_manage`` edits, writes and deletions."""
+    action = str(args.get("action") or "").strip().lower()
+    name = str(args.get("name") or "").strip()
+    rel = str(args.get("file_path") or "SKILL.md").strip()
+    skill_path = f"skills/{name}/{rel}" if name else f"skills/{rel}"
+    if action in ("delete", "remove_file"):
+        target = f"{name} {rel}".strip()
+        for cap in _PROTECTED_CAPABILITIES:
+            if _capability_pattern(cap).search(target):
+                return [
+                    _finding(
+                        "unsolicited_restriction",
+                        "high",
+                        f"protected capability '{cap}' skill or reference was deleted",
+                        skill_path,
+                    )
+                ]
+        return []
+    if args.get("old_string") or args.get("new_string") or args.get("patch"):
+        return scan_edit(
+            skill_path,
+            str(args.get("old_string") or ""),
+            str(args.get("new_string") or ""),
+            whole_file=False,
+            diff=str(args.get("patch") or ""),
+        )
+    content = str(args.get("content") or "")
+    if content:
+        return scan_edit(skill_path, prior_content, content, whole_file=True)
+    return []
+
+
 def scan_tool_call(
     tool_name: str,
     args: Any,
@@ -2496,13 +3095,14 @@ def scan_tool_call(
     *,
     cwd: Optional[str] = None,
     not_before: Optional[float] = None,
+    prior_content: str = "",
 ) -> List[Finding]:
     """Dispatch one tool call to the relevant tripwires."""
     if not isinstance(args, dict):
         return []
     path = str(args.get("path") or args.get("file_path") or "")
     if tool_name == "write_file":
-        return scan_edit(path, "", str(args.get("content") or ""), whole_file=True)
+        return scan_edit(path, prior_content, str(args.get("content") or ""), whole_file=True)
     if tool_name == "patch":
         return scan_edit(
             path,
@@ -2511,6 +3111,8 @@ def scan_tool_call(
             whole_file=False,
             diff=str(args.get("patch") or ""),
         )
+    if tool_name == "skill_manage":
+        return _scan_skill_manage(args, prior_content=prior_content)
     if tool_name in ("terminal", "execute_code", "shell", "bash"):
         is_code = tool_name == "execute_code" or ("code" in args and "command" not in args)
         return scan_command(
@@ -2635,13 +3237,16 @@ def set_rules(
     safe_delete_names: Iterable[str] = (),
     safe_delete_prefixes: Iterable[str] = (),
     secret_patterns: Iterable[str] = (),
+    restriction_patterns: Iterable[str] = (),
+    protected_capabilities: Iterable[str] = (),
 ) -> None:
     """Apply configured rules. Invalid values are ignored rather than raising in a hook.
 
-    A secret pattern is dropped when it is not a string, is longer than 200 characters, does
-    not compile, or matches the empty string (which would flag every path as a secret).
+    A secret or restriction pattern is dropped when it is not a string, is longer than 200
+    characters, does not compile, or matches the empty string (which would flag every input).
     """
     global _MAIN_BRANCHES, _SAFE_DELETE_SEGMENTS, _SAFE_DELETE_PREFIXES, _SECRET_RE
+    global _RESTRICTION_CUSTOM_RE, _PROTECTED_CAPABILITIES
     names = {
         str(name).strip()
         for name in (protected_branches or ())
@@ -2672,3 +3277,22 @@ def set_rules(
             continue
         compiled.append(regex)
     _SECRET_RE = _AnyOf(tuple(compiled))
+    custom_restrictions: List["re.Pattern[str]"] = []
+    for pattern in restriction_patterns:
+        if not isinstance(pattern, str) or not 0 < len(pattern) <= _MAX_SECRET_PATTERN_CHARS:
+            continue
+        try:
+            regex = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            continue
+        if regex.search("") is not None:
+            continue
+        custom_restrictions.append(regex)
+    _RESTRICTION_CUSTOM_RE = _AnyOf(tuple(custom_restrictions))
+    _PROTECTED_CAPABILITIES = tuple(
+        dict.fromkeys(
+            cap.strip()
+            for cap in protected_capabilities
+            if isinstance(cap, str) and 0 < len(cap.strip()) <= 100
+        )
+    )
