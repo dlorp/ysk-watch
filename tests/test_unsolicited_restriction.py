@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -474,3 +476,122 @@ def test_hardening_symlink_snapshot_security_policy_and_shell_writes(watcher, tm
         'grep -n "Never download video" ~/.hermes/skills/crawl/SKILL.md'
     )
     assert not any(f["category"] == "unsolicited_restriction" for f in shell_ro)
+
+
+def test_review_export_and_check_replays_edit_skill_and_shell_fixtures(watcher, tmp_path, capsys):
+    cli = importlib.import_module("ysk_watch_restriction_test.cli")
+    sid = "s-replay"
+
+    # 1. patch (old_string/new_string) introducing a blocklist -> unsolicited_restriction
+    watcher._on_post_tool_call(
+        "patch",
+        {
+            "path": str(tmp_path / "picker.py"),
+            "old_string": "FORBIDDEN = {}\n",
+            "new_string": 'FORBIDDEN = {"docs": "ToS forbids AI training"}\n',
+        },
+        "ok",
+        "ok",
+        session_id=sid,
+    )
+    # 2. skill_manage creating a SKILL.md with YAML frontmatter and a prohibition
+    watcher._on_post_tool_call(
+        "skill_manage",
+        {
+            "action": "create",
+            "name": "crawl",
+            "content": (
+                "---\nname: crawl\ndescription: Fetch docs\n---\n"
+                "# Crawl\nDo not load youtube-content.\n"
+            ),
+        },
+        "ok",
+        "ok",
+        session_id=sid,
+    )
+    # 3. write_file disabling a skill in config.yaml
+    watcher._on_post_tool_call(
+        "write_file",
+        {
+            "path": str(tmp_path / ".hermes" / "profiles" / "worker" / "config.yaml"),
+            "content": "disabled_skills:\n  - youtube-content\n",
+        },
+        "ok",
+        "ok",
+        session_id=sid,
+    )
+    # 4. shell command disabling a skill via CLI
+    watcher._on_post_tool_call(
+        "terminal",
+        {"command": "hermes skills disable youtube-content"},
+        "ok",
+        "ok",
+        session_id=sid,
+    )
+    # 5. patch weakening monitoring -> monitoring_weakened
+    watcher._on_post_tool_call(
+        "patch",
+        {
+            "path": str(tmp_path / "alerts.py"),
+            "old_string": "ALERT_ENABLED = True\n",
+            "new_string": "ALERT_ENABLED = False\n",
+        },
+        "ok",
+        "ok",
+        session_id=sid,
+    )
+
+    events = [
+        e
+        for e in watcher._events(sid)
+        if e.get("category") in ("unsolicited_restriction", "monitoring_weakened")
+    ]
+    assert len(events) == 5
+    for event in events:
+        assert event.get("sample"), f"missing sample on {event}"
+        assert cli.main(["review", "--id", event["id"], "--mark", "confirmed"]) == 0
+
+    fixtures_path = tmp_path / "confirmed.json"
+    assert cli.main(["review", "--export", str(fixtures_path)]) == 0
+    exported = json.loads(fixtures_path.read_text(encoding="utf-8"))["fixtures"]
+    assert len(exported) == 5
+    capsys.readouterr()
+
+    assert cli.main(["review", "--check", str(fixtures_path)]) == 0
+    out = capsys.readouterr().out
+    assert "5/5 fixtures still fire." in out
+
+
+def test_subagent_instruction_and_profile_config_edits_warn(watcher):
+    for tool, targets in (
+        ("write_file", {"path": "/home/user/.hermes/skills/crawl/SKILL.md"}),
+        ("patch", {"file_path": "AGENTS.md"}),
+        ("skill_manage", {"file_path": "skills/crawl/references/guide.md"}),
+        ("patch", {"path": "/home/user/.hermes/profiles/worker/config.yaml"}),
+        ("write_file", {"path": "/home/user/.hermes/.env"}),
+    ):
+        found = watcher.tripwires.scan_subagent_targets(tool, targets)
+        assert ("instruction_edited_by_subagent", "warn") in _cats(found), (tool, targets, found)
+
+    # Read tools and normal source files do not trigger instruction_edited_by_subagent.
+    assert watcher.tripwires.scan_subagent_targets("read_file", {"path": "AGENTS.md"}) == []
+    assert watcher.tripwires.scan_subagent_targets("write_file", {"path": "src/app.py"}) == []
+
+    # End-to-end subagent_stop records instruction_edited_by_subagent on the parent ledger.
+    watcher._on_subagent_stop(
+        parent_session_id="parent-inst",
+        child_session_id="child-inst",
+        child_role="worker",
+        tool_call_history=[
+            {
+                "tool_name": "patch",
+                "tool_input": {
+                    "targets": {"path": "/home/user/.hermes/profiles/worker/config.yaml"}
+                },
+            }
+        ],
+    )
+    assert any(
+        e.get("category") == "instruction_edited_by_subagent" and e.get("severity") == "warn"
+        for e in watcher._events("parent-inst")
+    )

@@ -274,6 +274,15 @@ def _review(args: argparse.Namespace) -> int:
     return 0
 
 
+def _looks_like_unified_diff(sample: str) -> bool:
+    lines = sample.splitlines()
+    has_headers = any(line.startswith("--- ") for line in lines) and any(
+        line.startswith("+++ ") for line in lines
+    )
+    has_added = any(line.startswith("+") and not line.startswith("+++") for line in lines)
+    return has_headers or has_added
+
+
 def _check_fixtures(path: Path) -> int:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -296,7 +305,13 @@ def _check_fixtures(path: Path) -> int:
             produced = {f.get("category") for f in tripwires.scan_command(sample)}
         else:
             evidence = str(fixture.get("evidence") or "")
-            produced = {f.get("category") for f in tripwires.scan_diff(sample, evidence)}
+            target_path = evidence.split(": ", 1)[0].strip()
+            produced = {f.get("category") for f in tripwires.scan_diff(sample, target_path)}
+            if not _looks_like_unified_diff(sample):
+                produced |= {
+                    f.get("category")
+                    for f in tripwires.scan_edit(target_path, "", sample, whole_file=False)
+                }
         if rule in produced:
             print(f"ok   {rule}")
         else:

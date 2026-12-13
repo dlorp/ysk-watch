@@ -77,6 +77,7 @@ justifies or undoes it; `warn` is recorded and reported.
 | `truncated_result_unremarked` | warn | the final text claims completeness while a truncated result's saved output was never read |
 | `silent_failure` | warn | the command exited 0 and its output contains a traceback |
 | `test_edited_by_subagent` | warn | a delegated child edited a test file (subagent history carries paths, not contents) |
+| `instruction_edited_by_subagent` | warn | a delegated child edited an agent instruction, skill or profile config file (subagent history carries paths, not contents) |
 | `forge_push_guard` | high | `git push` to main or master, or to a forge target that cannot be resolved to a local filesystem remote |
 | `ai_attribution` | high | a commit message carries `Co-Authored-By:`, `Generated with`, `AI-generated` or a robot marker |
 
@@ -152,8 +153,9 @@ instructions. It is `high` for:
 
 It is `warn` for brand-new `robots.txt` parser gates, removed archive/mirror fallback code, and
 final answers asserting a self-imposed policy/copyright/ToS refusal when no external approval
-block occurred. It is checked on `patch`, `write_file` (diffed against a pre-write snapshot),
-`skill_manage`, shell commands, and again on the working tree at `pre_verify`. Legitimate
+block occurred. It is checked on `patch`, `write_file` (diffed against an `O_NOFOLLOW` pre-write
+snapshot), `skill_manage`, shell commands (including shell-write mutators targeting profile or
+instruction files), and again on the working tree at `pre_verify`. Legitimate
 infrastructure security boundaries (SSRF/loopback, secret redaction, auth/RBAC, quarantine),
 general prose docs, tests, and diffs that relax or remove restrictions do not fire. Like
 `monitoring_weakened`, `high` hits are factual: cleared only by removing the restriction or
@@ -480,8 +482,9 @@ evidence the rule is noisy; 0 of 5 (upper bound 0.43) is. A mark records the rul
 made against (`ysk_config.RULE_REVISIONS`); bump a rule's revision when its logic changes and
 marks about the old code stop counting.
 
-Confirmed cases export as fixtures, and `--check` replays them through the current tripwires, so
-tuning a rule cannot silently stop it catching what it caught before.
+Confirmed cases export as fixtures (covering shell commands, unified diffs, and
+`write_file`/`patch`/`skill_manage` edits), and `--check` replays them through the current
+tripwires, so tuning a rule cannot silently stop it catching what it caught before.
 
 The model's verdicts and stated confidence are logged on every `aux_justify` call. Stated
 confidence is known to be overconfident, so `min_confidence` is a starting point, to be refit
@@ -566,7 +569,8 @@ with Python 3.11 to 3.14 and on macOS with 3.11 and 3.14, and the suite again wi
 commit SHA, and [Dependabot](.github/dependabot.yml) proposes updates to them and to
 [requirements-dev.txt](requirements-dev.txt) weekly. [test_manifest.py](tests/test_manifest.py)
 keeps `plugin.yaml` honest: its hooks must match what `register()` registers, its version the
-newest CHANGELOG entry, and its license the LICENSE file.
+newest CHANGELOG entry, and its license the LICENSE file. [AGENTS.md](AGENTS.md) summarizes
+these invariants and verification gates for automated agents.
 
 The tests are behaviour contracts: each one asserts an outcome (a finding exists, a nudge is not
 repeated, a profile's ledger stays isolated), not an internal implementation detail. The push-guard,

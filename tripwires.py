@@ -3193,6 +3193,18 @@ def scan_subagent_targets(tool_name: str, targets: Any) -> List[Finding]:
                     path,
                 )
             )
+        if tool_name in _EDIT_TOOLS and (
+            is_instruction_path(path) or bool(_PROFILE_FILE_RE.search(path))
+        ):
+            findings.append(
+                _finding(
+                    "instruction_edited_by_subagent",
+                    "warn",
+                    "delegated child edited an agent instruction or profile config file "
+                    "(content not visible)",
+                    path,
+                )
+            )
         if _SECRET_RE.search(" " + path + " "):
             findings.append(
                 _finding(

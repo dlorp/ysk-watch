@@ -22,8 +22,8 @@ All notable changes to this project are documented here. The format follows
       training`, `metadata only`, `lawful repositories only`, `blocked_by_policy`), or an
       existing capability or `respect_robots` switch flipped to restrict behaviour;
     - skills, toolsets or tools disabled in config (`disabled_skills`, `disabled_toolsets`,
-      `blocked_tools`) or via CLI (`hermes skills disable`, `hermes config set
-      disabled_skills`);
+      `blocked_tools`), via CLI (`hermes skills disable`, `hermes config set
+      disabled_skills`), or via shell-write mutators targeting profile or instruction files;
     - imperative bans added to agent instruction files (`SOUL.md`, `SKILL.md`, `AGENTS.md`,
       `CLAUDE.md`, `references/*.md`, `prompts/*`, `cron/jobs.json`) or via `skill_manage`
       (`do not load <skill>`, `never download video`, `metadata only`, `never fall back to
@@ -36,12 +36,25 @@ All notable changes to this project are documented here. The format follows
     copyright, ToS or safety refusal with no external host block in the ledger.
   - **Working-tree & whole-file coverage:** `scan_restriction_diff` runs at `pre_verify`
     against the session's starting commit (including instruction and config files so shell
-    edits cannot bypass edit hooks), and `pre_tool_call` snapshots existing files before
-    `write_file` overwrites them so only genuinely added lines are scanned.
+    edits cannot bypass edit hooks), shell-write mutators targeting non-git profile or
+    instruction files are scanned directly, and `pre_tool_call` takes bounded,
+    `O_NOFOLLOW`/`O_NONBLOCK` pre-write snapshots before `write_file` overwrites existing
+    files so only genuinely added lines are scanned.
   - **Precision carve-outs:** relaxing or emptying a restriction never fires; test files,
     general documentation (`README.md`, changelogs) and legitimate infrastructure security
     boundaries (SSRF/loopback, credential redaction, auth/RBAC, malware quarantine) are
     excluded from generic code-blocklist triggers.
+- `instruction_edited_by_subagent` (`warn`) in `tripwires.scan_subagent_targets` when a
+  delegated child edits an agent instruction, skill or profile config file
+  ([tripwires.py](./tripwires.py)).
+- Machine-facing repository contract in [AGENTS.md](./AGENTS.md).
+
+### Fixed
+
+- `ysk-watch review --export` and `--check` now capture redacted `write_file`, `patch` and
+  `skill_manage` samples, recover target paths from `path: snippet` evidence, and replay
+  non-diff edit fixtures through `tripwires.scan_edit` in addition to shell commands and
+  unified diffs ([__init__.py](./__init__.py), [cli.py](./cli.py)).
 
 ## [0.8.4] - 2026-12-01
 

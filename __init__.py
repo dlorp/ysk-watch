@@ -1119,15 +1119,21 @@ def _on_post_tool_call(
                 _note_root(led, str(run["tree_root"]), edited=False)
         findings = _allowlisted(findings, call_dir, led)
         if findings:
-            cmd_text = tripwires._command_of(args) if tool_name in commands else ""
+            raw_sample = ""
+            if tool_name in commands:
+                raw_sample = tripwires._command_of(args)
+            elif tool_name in ("write_file", "patch", "skill_manage") and isinstance(args, dict):
+                raw_sample = str(
+                    args.get("patch") or args.get("new_string") or args.get("content") or ""
+                )
             # Redact first, then cut: a cut can split a token below the redaction patterns'
             # minimum length and let its head through.
-            sample = tripwires.redact(cmd_text)[:600] if cmd_text else ""
+            sample = tripwires.redact(raw_sample)[:600] if raw_sample else ""
             for f in findings:
                 f["tool"] = tool_name
                 # Keep the input that made the rule fire, so `ysk-watch review` can turn a
                 # confirmed case into a replayable regression fixture.
-                if sample:
+                if sample and f.get("severity") != "info":
                     f.setdefault("sample", sample)
             _record(ids, findings)
             repo = _repo_name(call_dir)
